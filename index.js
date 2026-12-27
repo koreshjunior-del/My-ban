@@ -87,9 +87,12 @@ function rememberSent(id) {
 function loadBans() {
   try {
     const data = JSON.parse(fs.readFileSync(BAN_FILE, 'utf8'));
-    return data && typeof data === 'object' ? data : { numbers: {} };
+    if (!data || typeof data !== 'object') return { numbers: {}, channels: {} };
+    if (!data.numbers) data.numbers = {};
+    if (!data.channels) data.channels = {};
+    return data;
   } catch {
-    return { numbers: {} };
+    return { numbers: {}, channels: {} };
   }
 }
 
@@ -103,6 +106,7 @@ function saveBans(bans) {
 
 const bans = loadBans();
 if (!bans.numbers) bans.numbers = {};
+if (!bans.channels) bans.channels = {};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -123,6 +127,129 @@ function normalizeJid(jid) {
   } catch {
     return jid;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Channel (WhatsApp newsletter) helpers
+// ---------------------------------------------------------------------------
+// A channel is identified by its <id>@newsletter JID for the API, but its
+// invite code (the part after https://whatsapp.com/channel/) is far easier
+// for a human to copy.  We store the full JID as the key and keep the invite
+// code alongside it for display.
+function isChannelJid(jid) {
+  return typeof jid === 'string' && jid.endsWith('@newsletter');
+}
+
+function channelJidFromInvite(input) {
+  const s = String(input || '').trim();
+  if (!s) return null;
+  if (/^\d+@newsletter$/i.test(s)) return s.replace(/@newsletter$/i, '@newsletter');
+  const mLink = s.match(/whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/i);
+  const code = mLink ? mLink[1] : s.replace(/^.*\//, '').replace(/[?#].*$/, '');
+  if (!code || !/^[A-Za-z0-9_-]+$/.test(code)) return null;
+  return `${code}@newsletter`;
+}
+
+function getContextInfo(message) {
+  if (!message || typeof message !== 'object') return {};
+  let sys = message;
+  if (message.ephemeralMessage) sys = message.ephemeralMessage.message;
+  else if (message.viewOnceMessage) sys = message.viewOnceMessage.message;
+  else if (message.viewOnceMessageV2) sys = message.viewOnceMessageV2.message;
+  if (!sys || typeof sys !== 'object') return {};
+  for (const v of Object.values(sys)) {
+    if (v && typeof v === 'object' && v.contextInfo) return v.contextInfo;
+  }
+  return {};
+}
+
+function channelCode(jid) {
+  return String(jid || '').replace(/@newsletter$/, '');
+}
+
+// Turn "what the admin typed" (invite link / invite code / numeric JID) into
+// the numeric <id>@newsletter JID that forwarded messages carry.  Invite
+// links only carry the short code, so we ask WhatsApp for the real id; if the
+// lookup fails we still keep the code form so the ban isn't lost.
+async function resolveChannelJid(input) {
+  const parsed = channelJidFromInvite(input);
+  if (!parsed) return null;
+  const code = channelCode(parsed);
+  if (/^\d+$/.test(code)) return { jid: parsed, name: '' };
+  try {
+    const meta = await sock.newsletterMetadata('invite', code);
+    const id = meta?.id ? String(meta.id) : '';
+    if (id) {
+      const jid = id.endsWith('@newsletter') ? id : `${id}@newsletter`;
+      return { jid, name: meta?.name || '', code };
+    }
+  } catch (e) {
+    log('newsletterMetadata(invite) failed:', e.message);
+  }
+  return { jid: parsed, name: '' };
+}
+
+// A WhatsApp number counts as banned if its digits are in bans.numbers.
+function findBannedNumber(jid) {
+  const d = digitsOf(jid);
+  if (!d) return null;
+  return bans.numbers[d] || null;
+}
+
+// A channel counts as banned if its JID is stored, or if any stored entry
+// matches its invite code (covers bans saved before the id could be resolved).
+function findBannedChannel(jid) {
+  if (!jid) return null;
+  if (bans.channels[jid]) return bans.channels[jid];
+  const code = channelCode(jid);
+  for (const [key, info] of Object.entries(bans.channels)) {
+    if (info?.code === code || channelCode(key) === code) return info;
+  }
+  return null;
+}
+
+// Pull the channel that a message was forwarded from.  WhatsApp puts this in
+// the message's contextInfo when someone forwards a channel post into a group.
+function getForwardedChannelInfo(message) {
+  if (!message || typeof message !== 'object') return null;
+  // Walk every message wrapper looking for a contextInfo that carries the
+  // forwarded-newsletter marker.  Covers text, media, polls, buttons, etc.
+  let sys = message;
+  if (message.ephemeralMessage) sys = message.ephemeralMessage.message;
+  else if (message.viewOnceMessage) sys = message.viewOnceMessage.message;
+  else if (message.viewOnceMessageV2) sys = message.viewOnceMessageV2.message;
+  else if (message.documentWithCaptionMessage) sys = message.documentWithCaptionMessage.message;
+  if (!sys || typeof sys !== 'object') return null;
+
+  let info = null;
+  for (const v of Object.values(sys)) {
+    if (v && typeof v === 'object' && v.contextInfo?.forwardedNewsletterMessageInfo) {
+      info = v.contextInfo.forwardedNewsletterMessageInfo;
+      break;
+    }
+  }
+  if (!info?.newsletterJid) return null;
+  const jid = info.newsletterJid.endsWith('@newsletter')
+    ? info.newsletterJid
+    : `${info.newsletterJid}@newsletter`;
+  return {
+    jid,
+    name: info.newsletterName || '',
+    serverMessageId: info.serverMessageId ?? null,
+  };
+}
+
+// Any channel JID mentioned in the message text (e.g. a channel link or a
+// raw 120363000000000000@newsletter id) counts as a channel to ban.
+function getChannelRefsFromText(text) {
+  const out = [];
+  if (!text) return out;
+  const linkRe = /whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/gi;
+  let m;
+  while ((m = linkRe.exec(text)) !== null) out.push(`${m[1]}@newsletter`);
+  const jidRe = /(\d+)@newsletter/g;
+  while ((m = jidRe.exec(text)) !== null) out.push(`${m[1]}@newsletter`);
+  return out;
 }
 
 function getText(message) {
@@ -150,6 +277,13 @@ function getMentions(message) {
 function isOwner(jid) {
   if (OWNER_NUMBERS.length === 0) return true;
   return OWNER_NUMBERS.includes(digitsOf(jid));
+}
+
+// Strictly "this number is in OWNER_NUMBERS" — used to keep the real owner's
+// own messages from being deleted by the ban enforcers.  When OWNER_NUMBERS is
+// empty everybody can command the bot, but nobody is exempt from bans.
+function isListedOwner(jid) {
+  return OWNER_NUMBERS.length > 0 && OWNER_NUMBERS.includes(digitsOf(jid));
 }
 
 function ownerAllowedForCall(msg, senderJid) {
@@ -222,9 +356,14 @@ const HELP_TEXT = [
   '/stop — stop the burst in this chat',
   '/ban @user — kick + add to ban list (bot must be admin)',
   '/ban (reply) — same, for the quoted sender',
+  '/ban <number> — ban that number (auto-delete + auto-kick)',
+  '/bannumber <number> — ban a number from anywhere, kicks if present',
   '/unban <number>',
   '/banlist',
   '/banall — remove every non-admin member (owner only)',
+  '/banchannel <channel link or id> — delete messages forwarded from this channel',
+  '/unbanchannel <channel link or id>',
+  '/channellist — show banned channels',
   '/status',
 ].join('\n');
 
@@ -244,7 +383,7 @@ async function handleCommand(msg, chatJid, senderJid, cmd, args, text) {
       await reply(
         chatJid,
         msg,
-        `Bot online\nUptime: ${Math.floor((Date.now() - startedAt) / 1000)}s\nActive burst here: ${active ? 'yes' : 'no'}\nBanned numbers: ${Object.keys(bans.numbers).length}`
+        `Bot online\nUptime: ${Math.floor((Date.now() - startedAt) / 1000)}s\nActive burst here: ${active ? 'yes' : 'no'}\nBanned numbers: ${Object.keys(bans.numbers).length}\nBanned channels: ${Object.keys(bans.channels).length}`
       );
       return;
     }
@@ -367,11 +506,73 @@ async function handleCommand(msg, chatJid, senderJid, cmd, args, text) {
       return;
     }
 
+    case 'bannumber':
+    case 'bannum': {
+      // Ban a WhatsApp number globally: auto-delete its messages and auto-kick
+      // it from groups the bot watches, even if it isn't in this group yet.
+      const rest = [...args];
+      const raw = rest.length ? rest[0] : '';
+      const d = raw.replace(/\D/g, '');
+      if (!d || d.length < 6) {
+        await reply(chatJid, msg, 'Usage: /bannumber <number with country code>');
+        return;
+      }
+      if (bans.numbers[d]) {
+        await reply(chatJid, msg, `Already banned: ${d}`);
+        return;
+      }
+      bans.numbers[d] = { at: Date.now(), group: chatJid };
+      saveBans(bans);
+      let kicked = false;
+      if (isGroup) {
+        try {
+          const meta = await sock.groupMetadata(chatJid);
+          const target = normalizeJid(toUserJid(d));
+          const inGroup = meta.participants.some((p) => normalizeJid(p.id) === target);
+          if (inGroup && (await isBotGroupAdmin(chatJid))) {
+            await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
+            kicked = true;
+          }
+        } catch (e) {
+          log('bannumber kick failed:', e.message);
+        }
+      }
+      await reply(chatJid, msg, `Banned number: ${d}${kicked ? ' (kicked from this group)' : ''}`);
+      return;
+    }
+
     case 'ban':
     case 'kick': {
       if (!isGroup) {
         await reply(chatJid, msg, 'Groups only.');
         return;
+      }
+      // Reply to a message forwarded from a channel -> ban that channel.
+      const ctx0 = getContextInfo(msg.message);
+      if (ctx0.quotedMessage) {
+        const chFwd = getForwardedChannelInfo(ctx0.quotedMessage);
+        if (chFwd) {
+          if (findBannedChannel(chFwd.jid)) {
+            await reply(chatJid, msg, `Channel already banned: ${chFwd.name ? `${chFwd.name} (${channelCode(chFwd.jid)})` : channelCode(chFwd.jid)}`);
+            return;
+          }
+          const admin0 = await isBotGroupAdmin(chatJid);
+          if (!admin0) {
+            await reply(chatJid, msg, 'I need group admin (delete messages) to ban channels.');
+            return;
+          }
+          let name = '';
+          try {
+            const meta = await sock.newsletterMetadata('jid', chFwd.jid);
+            name = meta?.name || '';
+          } catch {}
+          name = chFwd.name || name;
+          bans.channels[chFwd.jid] = { at: Date.now(), group: chatJid, name, code: channelCode(chFwd.jid) };
+          saveBans(bans);
+          const nm = name;
+          await reply(chatJid, msg, `Banned channel: ${nm ? `${nm} (${channelCode(chFwd.jid)})` : channelCode(chFwd.jid)}`);
+          return;
+        }
       }
       let targets = getMentions(msg.message);
       // also allow plain numbers as args
@@ -405,6 +606,139 @@ async function handleCommand(msg, chatJid, senderJid, cmd, args, text) {
       }
       saveBans(bans);
       await reply(chatJid, msg, `Banned: ${targets.map(digitsOf).join(', ')}`);
+      return;
+    }
+
+    case 'banchannel':
+    case 'chban': {
+      if (!isGroup) {
+        await reply(chatJid, msg, 'Groups only. Channel bans apply to forwards in groups.');
+        return;
+      }
+      // Collect channel refs from: forwarded-message metadata, the quoted
+      // message, links / raw ids in the arguments, and the message text.
+      const refs = new Set();
+      const fwd = getForwardedChannelInfo(msg.message);
+      if (fwd) refs.add(fwd.jid);
+
+      const ctx = getContextInfo(msg.message);
+      if (ctx.quotedMessage) {
+        const quotedFwd = getForwardedChannelInfo(ctx.quotedMessage);
+        if (quotedFwd) refs.add(quotedFwd.jid);
+        for (const r of getChannelRefsFromText(getText(ctx.quotedMessage))) refs.add(r);
+      }
+      for (const r of getChannelRefsFromText(args.join(' '))) refs.add(r);
+      for (const a of args) {
+        const j = channelJidFromInvite(a);
+        if (j) refs.add(j);
+      }
+
+      // If the user replied to / forwarded a message, every channel found in
+      // contextInfo is treated as a forward source -> ban all of them.
+      const list = [...refs].filter(Boolean);
+      if (!list.length) {
+        await reply(
+          chatJid,
+          msg,
+          'Reply to a forwarded channel post, or give a channel link:\n/banchannel https://whatsapp.com/channel/XXXX\n/banchannel 120363000000000000@newsletter'
+        );
+        return;
+      }
+
+      const admin = await isBotGroupAdmin(chatJid);
+      if (!admin) {
+        await reply(chatJid, msg, 'I need group admin (delete messages) to ban channels.');
+        return;
+      }
+
+      const names = [];
+      for (const raw of list) {
+        let jid = raw;
+        let name = '';
+        let code = channelCode(raw);
+        if (/^\d+$/.test(code)) {
+          try {
+            const meta = await sock.newsletterMetadata('jid', jid);
+            name = meta?.name || '';
+          } catch {}
+        } else {
+          const resolved = await resolveChannelJid(raw);
+          if (resolved) {
+            jid = resolved.jid;
+            name = resolved.name || '';
+            code = resolved.code || code;
+          }
+        }
+        bans.channels[jid] = { at: Date.now(), group: chatJid, name, code };
+        names.push(name ? `${name} (${code})` : code);
+      }
+      saveBans(bans);
+
+      // Also remove messages already posted in this group that came from
+      // those channels, if we can see them in the quote context only.
+      await reply(chatJid, msg, `Banned channel(s): ${names.join(', ')}\nAny message forwarded from them will be deleted.`);
+      return;
+    }
+
+    case 'unbanchannel':
+    case 'chunban': {
+      const argText = args.join(' ');
+      const refs = new Set(getChannelRefsFromText(argText));
+      for (const a of args) {
+        const j = channelJidFromInvite(a);
+        if (j) refs.add(j);
+      }
+      const list = [...refs].filter(Boolean);
+      if (!list.length) {
+        await reply(chatJid, msg, 'Usage: /unbanchannel <channel link or id>');
+        return;
+      }
+      const removed = [];
+      for (const raw of list) {
+        // Try the input as-is, then the resolved numeric JID, then by code.
+        let hit = null;
+        if (bans.channels[raw]) hit = raw;
+        if (!hit) {
+          const resolved = await resolveChannelJid(raw);
+          if (resolved && bans.channels[resolved.jid]) hit = resolved.jid;
+        }
+        if (!hit) {
+          const code = channelCode(raw);
+          for (const [key, info] of Object.entries(bans.channels)) {
+            if (info?.code === code || channelCode(key) === code) {
+              hit = key;
+              break;
+            }
+          }
+        }
+        if (hit) {
+          delete bans.channels[hit];
+          removed.push(hit);
+        }
+      }
+      saveBans(bans);
+      await reply(
+        chatJid,
+        msg,
+        removed.length
+          ? `Unbanned channel(s): ${removed.map(channelCode).join(', ')}`
+          : 'None of those channels were in the ban list.'
+      );
+      return;
+    }
+
+    case 'channellist':
+    case 'channelbanlist': {
+      const entries = Object.entries(bans.channels);
+      if (!entries.length) {
+        await reply(chatJid, msg, 'Channel ban list is empty.');
+        return;
+      }
+      const lines = entries.map(([jid, info]) => {
+        const label = info?.name ? `${info.name} — ${channelCode(jid)}` : channelCode(jid);
+        return label;
+      });
+      await reply(chatJid, msg, `Banned channels:\n${lines.join('\n')}`);
       return;
     }
 
@@ -478,6 +812,60 @@ async function handleCommand(msg, chatJid, senderJid, cmd, args, text) {
 // ---------------------------------------------------------------------------
 // Message handler
 // ---------------------------------------------------------------------------
+// If a group message was forwarded from a banned channel (or links to one),
+// delete it.
+async function enforceChannelBan(msg, chatJid) {
+  if (!chatJid.endsWith('@g.us')) return false;
+  if (msg.key.fromMe) return false;
+  const sender = msg.key.participant || msg.key.remoteJid;
+  if (sender && isListedOwner(sender)) return false;
+  const fwd = getForwardedChannelInfo(msg.message);
+  let hitJid = fwd && findBannedChannel(fwd.jid) ? fwd.jid : null;
+  if (!hitJid) {
+    for (const ref of getChannelRefsFromText(getText(msg.message))) {
+      if (findBannedChannel(ref)) {
+        hitJid = ref;
+        break;
+      }
+    }
+  }
+  if (!hitJid) return false;
+  try {
+    await sock.sendMessage(chatJid, { delete: msg.key });
+    log('deleted message from banned channel', hitJid, 'in', chatJid);
+  } catch (e) {
+    log('channel ban delete failed:', e.message);
+  }
+  return true;
+}
+
+// Banned numbers: drop their messages and kick them out of the group again
+// if they are still in it (e.g. the ban was added after they joined).
+async function enforceNumberBan(msg, chatJid) {
+  if (msg.key.fromMe) return false;
+  const sender = chatJid.endsWith('@g.us') ? msg.key.participant : msg.key.remoteJid;
+  if (!sender || !findBannedNumber(sender)) return false;
+  if (isListedOwner(sender)) return false;
+  if (!chatJid.endsWith('@g.us')) {
+    log('ignored DM from banned number', digitsOf(sender));
+    return true;
+  }
+  try {
+    await sock.sendMessage(chatJid, { delete: msg.key });
+  } catch (e) {
+    log('number ban delete failed:', e.message);
+  }
+  try {
+    if (await isBotGroupAdmin(chatJid)) {
+      await sock.groupParticipantsUpdate(chatJid, [sender], 'remove');
+      log('removed banned participant on message:', digitsOf(sender), 'in', chatJid);
+    }
+  } catch (e) {
+    log('number ban kick failed:', e.message);
+  }
+  return true;
+}
+
 async function onMessagesUpsert(upsert) {
   if (upsert.type !== 'notify') return;
   for (const msg of upsert.messages) {
@@ -485,6 +873,12 @@ async function onMessagesUpsert(upsert) {
     if (!msg.key?.remoteJid) continue;
     if (msg.key.remoteJid === 'status@broadcast') continue;
     if (msg.key.id && sentIds.has(msg.key.id)) continue;
+
+    const chatJidEarly = msg.key.remoteJid;
+    const bannedChannelMsg = await enforceChannelBan(msg, chatJidEarly);
+    if (bannedChannelMsg) continue;
+    const bannedNumberMsg = await enforceNumberBan(msg, chatJidEarly);
+    if (bannedNumberMsg) continue;
 
     const text = getText(msg.message);
     if (!text) continue;

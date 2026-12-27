@@ -49,13 +49,19 @@ Default prefixes: `!` `/` `.`
 | `/buguser <number> [count] [delayMs] [text]` | Burst a DM at any number (country code, digits) |
 | `/stop` | Stop the burst in this chat |
 | `/ban @user` / reply to a message | Kick from group + save to ban list |
+| `/bannumber <number>` | Ban a number globally: messages auto-deleted, auto-kicked from groups |
+| `/banchannel <channel link or id>` | Delete messages forwarded from that channel |
+| `/unbanchannel <channel link or id>` | Remove a channel from the ban list |
+| `/channellist` | Show banned channels |
 | `/banall` | Remove every non-admin member (owner only when OWNER_NUMBERS set) |
 | `/unban <number>` | Remove from ban list |
 | `/banlist` | Show ban list |
 | `/status` | Uptime, active burst, ban count |
 | `/help` | Command list |
 
-Banned numbers get auto-removed whenever they join a group the bot is in (bot must be admin with "remove members").
+Banned numbers: their messages get deleted and they get kicked again if they are still in the group; they also get auto-removed whenever they join a group the bot is in (bot must be admin with "delete messages" + "remove members").
+
+Banned channels: any group message forwarded from a banned channel — or posting a link to it — gets deleted automatically. Ban a channel by forwarding a post from it and sending `/banchannel`, by replying to such a post with `/ban`, or by pasting the channel link: `/banchannel https://whatsapp.com/channel/XXXX`.
 
 ## Env vars
 
