@@ -58,6 +58,16 @@ Banned numbers get auto-removed whenever they join a group the bot is in (bot mu
 | `DEFAULT_DELAY` | `25` | Default gap between messages (ms) |
 | `TG_BOT_TOKEN` / `TG_CHAT_ID` | – | Optional Telegram notifications |
 
+## Deploy from GitHub
+
+Push the repo, then point any Docker/Node host at it. Build uses the `Dockerfile`;
+start command is `node index.js`.
+
+- Mount a persistent volume at `/data` — it holds `auth/` (WhatsApp session) and `bans.json`.
+  Without a volume, every restart/redeploy asks you to pair again.
+- Env vars: `PAIR_NUMBER` (bot account, country code + digits), `OWNER_NUMBERS` (your number, locks commands),
+  optional `TG_BOT_TOKEN` + `TG_CHAT_ID`.
+
 ## Notes
 
 - Only the bot's own number is linked. Nobody you target has to be paired — `/buguser` just messages their number.
