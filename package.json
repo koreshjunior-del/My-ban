@@ -1,0 +1,18 @@
+{
+  "name": "wa-bug-bot",
+  "version": "1.0.0",
+  "description": "WhatsApp multi-device bot: burst / freeze commands, group ban, admin tools",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
