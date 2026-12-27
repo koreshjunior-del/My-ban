@@ -2,7 +2,9 @@
 
 WhatsApp multi-device bot: `/bug` burst, `/ban` group kick with auto-kick ban list.
 
-Runs on any box with Node 18+ (VPS, laptop, container). Uses Baileys — pairs as a linked device, no Meta app review needed.
+Runs on any box with **Node 20 or newer** (VPS, laptop, container). Uses Baileys — pairs as a linked device, no Meta app review needed.
+
+> Node 18 will fail: Baileys 6.7.x refuses to install on anything below Node 20. Check with `node -v`; upgrade at https://nodejs.org.
 
 ## Run
 
@@ -10,6 +12,16 @@ Runs on any box with Node 18+ (VPS, laptop, container). Uses Baileys — pairs a
 npm install
 npm start
 ```
+
+`libsignal` (a Baileys dependency that normally installs straight from GitHub over git/SSH) is vendored in `vendor/libsignal-6.0.1.tgz` and pinned via `overrides` in `package.json`. That means `npm install` needs **no git, no SSH key, and no GitHub access** — plain registry access is enough.
+
+### If `npm install` errors
+
+| Error | Cause | Fix |
+|---|---|---|
+| `EBADENGINE` / `This package requires Node.js 20+` | Node 18 or older | Install Node 20+ (`node -v` to check) |
+| `Cannot find module '@whiskeysockets/baileys'` on `npm start` | install failed or was skipped | run `npm install` in the folder that contains `package.json` |
+| `Permission denied (publickey)` / `spawn git ENOENT` | old lockfile pointing at a git URL | already fixed in this version — the vendored tarball replaces it |
 
 First run prints a QR. On the phone: **WhatsApp → Settings → Linked devices → Link a device** and scan it. The session is saved in `./auth`, so later starts skip the QR.
 

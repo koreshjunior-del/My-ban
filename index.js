@@ -1,5 +1,14 @@
 'use strict';
 
+const NODE_MAJOR = parseInt(process.versions.node.split('.')[0], 10);
+if (NODE_MAJOR < 20) {
+  console.error(
+    `\nNode ${process.version} is too old for this bot.\n` +
+      `Upgrade to Node 20 or newer (https://nodejs.org), then run: npm install && npm start\n`
+  );
+  process.exit(1);
+}
+
 /**
  * WhatsApp multi-device bot
  * Commands: /bug, /bugall, /buglong, /buguser, /stop, /ban, /unban, /banlist, /banall, /help
